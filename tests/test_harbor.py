@@ -366,7 +366,8 @@ def _meeting_cell(policy: str, seed: int = 3) -> HarborCell:
 
 @pytest.mark.parametrize("cell", [
     *[c for c in cells(config(seeds="1060:1062")) if c.arm == "soc"],
-    _meeting_cell("accommodating"), _meeting_cell("picky"), _meeting_cell("stubborn", seed=5)],
+    _meeting_cell("accommodating"), _meeting_cell("picky"), _meeting_cell("stubborn", seed=5),
+    replace(_meeting_cell("stubborn", seed=5), env_config={"max_turns": 16})],
     ids=lambda c: f"{c.env}-{c.seats}-{c.seed}")
 @pytest.mark.parametrize("seed_secret", [None, "s" * 32])
 def test_oracle_plan_scores_what_it_promised(cell: HarborCell, seed_secret):
@@ -384,6 +385,36 @@ def test_oracle_plan_scores_what_it_promised(cell: HarborCell, seed_secret):
     result = rt.result()
     assert result["verified"] == 1 and result["reward"] == pytest.approx(plan.value)
     assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+    # One planned action per decision the agent made: none left over, none missing.
+    mine = [l for l in result["trace"] if l["type"] == "decision" and l["seat"] == cell.focal_seat]
+    assert len(mine) == len(plan.actions)
+
+
+def test_oracle_actions_follow_local_refs():
+    from parley_sim.oracle import NoOracle, enumerate_actions
+
+    inline = envs.get("meeting_scheduling").text().action_schema
+    move = inline["properties"]["move"]
+    with_refs = {**inline, "properties": {**inline["properties"], "move": {"$ref": "#/$defs/Move"}},
+                 "$defs": {"Move": move}}
+    assert enumerate_actions(with_refs) == enumerate_actions(inline)
+    with pytest.raises(NoOracle, match="recursive"):
+        enumerate_actions({"$defs": {"N": {"properties": {"next": {"$ref": "#/$defs/N"}}}},
+                           "$ref": "#/$defs/N"})
+
+
+def test_tasks_without_a_finite_move_set_get_the_plumbing_solution(tmp_path: Path, monkeypatch):
+    import parley_sim.adapters.harbor as harbor
+    from parley_sim.oracle import NoOracle
+
+    def unbounded(schema):
+        raise NoOracle("no finite set of values")
+
+    monkeypatch.setattr(harbor, "enumerate_actions", unbounded)
+    soc = next(c for c in cells(config()) if c.arm == "soc")
+    task = export_task(tmp_path, soc, chash="x", wheel=_wheel(tmp_path))
+    assert "def minimal" in (task / "solution" / "solve.sh").read_text()
+    assert "PARLEY_SOLUTION_TOKEN" not in (task / "environment" / "docker-compose.yaml").read_text()
 
 
 def test_oracle_is_best_against_a_conceding_counterpart():

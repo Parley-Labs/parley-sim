@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from parley_sim.core.protocol import JSON, IllegalAction, Seat
+from parley_sim.core.schema import inline_refs
 from parley_sim.envs import EnvEntry
 from parley_sim.runtime.episode import Episode, EpisodeComplete, EpisodeSpec
 
@@ -44,7 +45,12 @@ class Plan:
 def enumerate_actions(schema: JSON, limit: int = MAX_CANDIDATES) -> list[JSON]:
     """Every value of a schema built from objects, enums, consts and strings
     (strings take a fixed message). Optional properties are tried both present
-    and absent. Raises NoOracle when the set is unbounded or above `limit`."""
+    and absent; local `$ref`s are resolved first. Raises NoOracle when the set
+    is unbounded or above `limit`."""
+    try:
+        schema = inline_refs(schema)
+    except ValueError as exc:  # recursive or unresolvable
+        raise NoOracle(str(exc)) from exc
 
     def values(s: JSON) -> list[Any]:
         if "const" in s:
@@ -106,10 +112,10 @@ class _Scripted:
 
 
 def best_plan(entry: EnvEntry, *, seed: int, config: Mapping[str, Any], focal: Seat,
-              counterparts: Mapping[Seat, str], metric: str,
-              max_turns: int = 50) -> Plan:
-    """The best plan found for the focal seat. `counterparts` maps each other
-    seat to its scripted policy name."""
+              counterparts: Mapping[Seat, str], metric: str) -> Plan:
+    """The best plan found for the focal seat, with an action for every focal
+    decision the episode makes. `counterparts` maps each other seat to its
+    scripted policy name."""
     env = entry.env()
     candidates = enumerate_actions(entry.text().action_schema)
     stall = _stall(candidates)
@@ -133,8 +139,7 @@ def best_plan(entry: EnvEntry, *, seed: int, config: Mapping[str, Any], focal: S
         value = entry.episode_metrics(episode.lines).get(metric)
         return (float(value) if value is not None else float("-inf")), me.i
 
-    _, turns = play([])
-    turns = min(turns, max_turns)
+    _, turns = play([])  # the episode's length when the focal seat only stalls
     best, best_value = [stall] * turns, play([stall] * turns)[0]
     for k in range(turns):  # one move at one turn
         for a in candidates:
@@ -155,6 +160,11 @@ def best_plan(entry: EnvEntry, *, seed: int, config: Mapping[str, Any], focal: S
                 v = play(plan)[0]
                 if v > best_value:
                     best, best_value, improved = plan, v, True
+    # One action per decision the best plan's episode makes: moves can end it
+    # sooner than stalling would, or (past the plan's end, where the replay
+    # stalls) later.
+    _, decisions = play(best)
+    best = (best + [stall] * max(0, decisions - len(best)))[:decisions]
     return Plan(tuple(best), best_value, sims)
 
 
