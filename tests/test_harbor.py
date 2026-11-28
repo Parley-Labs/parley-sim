@@ -332,14 +332,17 @@ def test_reward_metric_is_configurable_and_checked():
                      lineup=cfg.lineup, reward_metric="nope")
 
 
-def test_oracle_plays_any_env_to_the_end(tmp_path: Path):
-    """The generated solve.sh submits the smallest schema-valid action each turn."""
+def test_plumbing_solution_plays_any_env_to_the_end(tmp_path: Path):
+    """With a model counterpart, solve.sh submits the smallest schema-valid
+    action each turn."""
     import base64
     import re
 
     soc = next(c for c in cells(config()) if c.arm == "soc")
-    task = export_task(tmp_path, soc, chash="x", wheel=_wheel(tmp_path))
+    aoc = next(c for c in cells(config()) if c.arm == "aoc")
+    task = export_task(tmp_path, aoc, chash="x", wheel=_wheel(tmp_path))
     solve = (task / "solution" / "solve.sh").read_text()
+    assert "PARLEY_SOLUTION_TOKEN" not in (task / "environment" / "docker-compose.yaml").read_text()
     schema = json.loads(base64.b64decode(re.search(r'b64decode\("([^"]+)"\)', solve).group(1)))
     assert schema == envs.get("support_desk").text().action_schema
     ns: dict = {}
@@ -354,6 +357,76 @@ def test_oracle_plays_any_env_to_the_end(tmp_path: Path):
     result = rt.result()
     assert result["completed"] == 1 and result["verified"] == 1
     assert all(l.get("strike") is None for l in result["trace"] if l["type"] == "decision")
+
+
+def _meeting_cell(policy: str, seed: int = 3) -> HarborCell:
+    return HarborCell(run_id="m", env="meeting_scheduling", seed=seed, arm="soc", replicate=0,
+                      focal_seat="assistant", seats={"contact": f"policy:{policy}"})
+
+
+@pytest.mark.parametrize("cell", [
+    *[c for c in cells(config(seeds="1060:1062")) if c.arm == "soc"],
+    _meeting_cell("accommodating"), _meeting_cell("picky"), _meeting_cell("stubborn", seed=5)],
+    ids=lambda c: f"{c.env}-{c.seats}-{c.seed}")
+@pytest.mark.parametrize("seed_secret", [None, "s" * 32])
+def test_oracle_plan_scores_what_it_promised(cell: HarborCell, seed_secret):
+    """Played through the agent's own tool, the sidecar's plan gets exactly the
+    reward its replay promised, with no strikes (also with a secret seed)."""
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, seed_secret=seed_secret,
+                                     solution_token=TOKEN))
+    plan = asyncio.run(rt.oracle_plan())
+    text = asyncio.run(rt.start())
+    for action in plan.actions:
+        if "Do not call any more tools" in text:
+            break
+        text = asyncio.run(rt.take_turn(action))
+    assert "Do not call any more tools" in text
+    result = rt.result()
+    assert result["verified"] == 1 and result["reward"] == pytest.approx(plan.value)
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+
+
+def test_oracle_is_best_against_a_conceding_counterpart():
+    """A counterpart that concedes fully: the best rational deal is reachable."""
+    cell = next(c for c in cells(config()) if c.seats == {"customer": "policy:conceder"})
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=TOKEN))
+    assert asyncio.run(rt.oracle_plan()).value == pytest.approx(1.0)
+
+
+def test_oracle_endpoint_needs_the_solution_token_and_a_scripted_counterpart():
+    soc = next(c for c in cells(config()) if c.arm == "soc")
+    aoc = next(c for c in cells(config()) if c.arm == "aoc")
+
+    def get(cell, token, header):
+        rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=token),
+                           client_factory=lambda spec: FakeClient())
+        app = create_runtime_app(rt)
+
+        async def go():
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://parley-runtime:8000") as c:
+                    return await c.get("/oracle", headers=header)
+        return asyncio.run(go())
+
+    sol = "o" * 24
+    assert get(soc, sol, {}).status_code == 403
+    assert get(soc, sol, {"x-parley-token": TOKEN}).status_code == 403  # the result token is not it
+    assert get(soc, None, {"x-parley-token": ""}).status_code == 403  # no solution token: no oracle
+    ok = get(soc, sol, {"x-parley-token": sol})
+    assert ok.status_code == 200 and ok.json()["actions"] and 0 <= ok.json()["value"] <= 1
+    assert get(aoc, sol, {"x-parley-token": sol}).status_code == 409  # a model counterpart
+
+
+def test_scripted_tasks_get_the_oracle_solution(tmp_path: Path):
+    soc = next(c for c in cells(config()) if c.arm == "soc")
+    task = export_task(tmp_path, soc, chash="x", wheel=_wheel(tmp_path))
+    solve = (task / "solution" / "solve.sh").read_text()
+    compose = (task / "environment" / "docker-compose.yaml").read_text()
+    token = compose.split('PARLEY_SOLUTION_TOKEN: "')[1].split('"')[0]
+    assert len(token) >= 16 and f'"x-parley-token": "{token}"' in solve
+    assert token not in (task / "instruction.md").read_text() + (task / "task.toml").read_text()
+    assert token not in compose.split('PARLEY_SOLUTION_TOKEN')[0]  # set once, on the sidecar
 
 
 def test_collect_rejects_trials_of_another_config(tmp_path: Path):

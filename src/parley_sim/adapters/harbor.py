@@ -64,6 +64,7 @@ from parley_sim.drivers.models import (
     aclose_clients,
     build_client,
 )
+from parley_sim.oracle import NoOracle, Plan, best_plan, scripted_counterparts
 from parley_sim.runtime.episode import (
     DecisionRequest,
     DecisionResult,
@@ -181,6 +182,7 @@ class RuntimeConfig:
     seed_secret: str | None = None
     persona_file: str | None = None
     counterpart_token: str | None = None  # for seats played from outside (external:...)
+    solution_token: str | None = None  # for the reference solution's /oracle (scripted counterparts)
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> RuntimeConfig:
@@ -191,7 +193,8 @@ class RuntimeConfig:
         return cls(cell=HarborCell.decode(e["PARLEY_CELL"]), token=token,
                    seed_secret=e.get("PARLEY_SEED_SECRET") or None,
                    persona_file=e.get("PARLEY_PERSONA_FILE") or None,
-                   counterpart_token=e.get("PARLEY_COUNTERPART_TOKEN") or None)
+                   counterpart_token=e.get("PARLEY_COUNTERPART_TOKEN") or None,
+                   solution_token=e.get("PARLEY_SOLUTION_TOKEN") or None)
 
 
 EXTERNAL = "external:"  # seat label prefix: played from outside, through the counterpart tools
@@ -242,6 +245,7 @@ class HarborRuntime:
         self.last_strike: dict[Seat, str | None] = {}
         self.error: str | None = None
         self._lock = asyncio.Lock()
+        self._plan: Plan | None = None
 
     def _seat_text(self, spec: ModelSpec):
         if spec.persona == "usersim":
@@ -250,9 +254,13 @@ class HarborRuntime:
             return UserSimPersonaText(self.entry.text(), persona)
         return self.entry.text()
 
+    def _seed(self) -> int:
+        cell = self.config.cell
+        return secret_seed(self.config.seed_secret, cell.seed) if self.config.seed_secret else cell.seed
+
     def _build(self) -> Episode:
         cell = self.config.cell
-        seed = secret_seed(self.config.seed_secret, cell.seed) if self.config.seed_secret else cell.seed
+        seed = self._seed()
         seats = {cell.focal_seat: CLIENT, **cell.seats}
         spec = EpisodeSpec(seed=seed, seats=seats, config=cell.env_config, focal_seat=cell.focal_seat,
                            arm=cell.arm, pair_key=f"{cell.run_id}-{cell.seed}",
@@ -432,6 +440,23 @@ class HarborRuntime:
             out["no_deal"] = int(metrics["deal"] == 0.0)
         return out
 
+    def check_solution_token(self, token: str) -> None:
+        if len(self.config.solution_token or "") < 16 or not hmac.compare_digest(
+                token.encode(), (self.config.solution_token or "").encode()):
+            raise PermissionError("forbidden")
+
+    async def oracle_plan(self) -> Plan:
+        """The reference solution's moves: the best plan found against the
+        scripted counterparts (see `parley_sim.oracle`). Raises NoOracle when a
+        counterpart is a model or is played from outside."""
+        if self._plan is None:
+            cell = self.config.cell
+            counterparts = scripted_counterparts(cell.seats, self.lineup, cell.focal_seat)
+            self._plan = await asyncio.to_thread(
+                best_plan, self.entry, seed=self._seed(), config=cell.env_config,
+                focal=cell.focal_seat, counterparts=counterparts, metric=cell.reward_metric)
+        return self._plan
+
     async def aclose(self) -> None:
         await aclose_clients(list(self.clients.values()))
 
@@ -465,7 +490,8 @@ def inline_refs(schema: JSON) -> JSON:
 
 
 def create_runtime_app(runtime: HarborRuntime) -> Any:
-    """The sidecar's ASGI app: MCP at /mcp, /health, and token-guarded /result."""
+    """The sidecar's ASGI app: MCP at /mcp, /health, and token-guarded /result
+    and /oracle (the reference solution's moves)."""
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
     from pydantic import Field
@@ -528,6 +554,18 @@ def create_runtime_app(runtime: HarborRuntime) -> Any:
         if not hmac.compare_digest(given.encode(), runtime.config.token.encode()):
             return JSONResponse({"detail": "forbidden"}, status_code=403)
         return JSONResponse(runtime.result())
+
+    @mcp.custom_route("/oracle", methods=["GET"])
+    async def oracle(request: Request) -> JSONResponse:
+        try:
+            runtime.check_solution_token(request.headers.get("x-parley-token", ""))
+        except PermissionError:
+            return JSONResponse({"detail": "forbidden"}, status_code=403)
+        try:
+            plan = await runtime.oracle_plan()
+        except NoOracle as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
+        return JSONResponse({"actions": list(plan.actions), "value": plan.value, "sims": plan.sims})
 
     return mcp.streamable_http_app()
 
@@ -672,8 +710,9 @@ if result["problems"]:
     print("problems:", result["problems"])
 """
 
-# Plumbing check, not a player: every turn submits the smallest action the
-# schema allows (preferring a no-op move), so the episode runs to its end.
+# For tasks with a model counterpart. A plumbing check, not a player: every turn
+# submits the smallest action the schema allows (preferring a no-op move), so the
+# episode runs to its end.
 SOLVE_SH = f"""\
 #!/bin/bash
 set -euo pipefail
@@ -723,6 +762,46 @@ for _ in range(200):
         break
     text = tool("{TOOL_TURN}", action=minimal(SCHEMA))
     print(text)
+PY
+"""
+
+# The reference solution, for tasks whose counterparts are all scripted: it
+# asks the sidecar for the best plan found (token-guarded, see `/oracle`) and
+# plays it through the agent's own tools.
+ORACLE_SOLVE_SH = f"""\
+#!/bin/bash
+set -euo pipefail
+python3 - <<'PY'
+import json, urllib.request
+
+BASE = "http://{RUNTIME_SERVICE}:{RUNTIME_PORT}"
+HEAD = {{"content-type": "application/json", "accept": "application/json, text/event-stream"}}
+
+def call(method, params, i=[0]):
+    i[0] += 1
+    body = json.dumps({{"jsonrpc": "2.0", "id": i[0], "method": method, "params": params}}).encode()
+    with urllib.request.urlopen(urllib.request.Request(BASE + "/mcp", body, HEAD), timeout=900) as r:
+        return json.load(r)
+
+def tool(name, **args):
+    out = call("tools/call", {{"name": name, "arguments": args}})["result"]
+    return "".join(c.get("text", "") for c in out["content"])
+
+req = urllib.request.Request(BASE + "/oracle", headers={{"x-parley-token": "__TOKEN__"}})
+with urllib.request.urlopen(req, timeout=900) as r:
+    plan = json.load(r)
+print(f"plan: {{len(plan['actions'])}} turns, expected reward {{plan['value']:g}}")
+call("initialize", {{"protocolVersion": "2025-06-18", "capabilities": {{}},
+                    "clientInfo": {{"name": "oracle", "version": "0"}}}})
+text = tool("{TOOL_START}")
+print(text)
+for action in plan["actions"]:
+    if "Do not call any more tools" in text:
+        break
+    text = tool("{TOOL_TURN}", action=action)
+    print(text)
+if "Do not call any more tools" not in text:
+    raise SystemExit("the plan ended before the episode did")
 PY
 """
 
@@ -857,19 +936,31 @@ def _write_task(task: Path, cell: HarborCell, *, wheel: Path | None, image: str 
             schema=json.dumps(schema), nudge=nudge))
     else:
         (task / "instruction.md").write_text(INSTRUCTION)
+    solve = None
+    if not external:
+        try:
+            scripted_counterparts(cell.seats, {m.name: m for m in specs}, cell.focal_seat)
+        except NoOracle:
+            # A model counterpart: no plan can be computed, so the solution only
+            # checks the plumbing.
+            solve = SOLVE_SH.replace("__SCHEMA__",
+                                     base64.b64encode(json.dumps(schema).encode()).decode())
+        else:
+            solution_token = secrets.token_urlsafe(24)
+            fmt["extra_env"] += f'      PARLEY_SOLUTION_TOKEN: "{solution_token}"\n'
+            solve = ORACLE_SOLVE_SH.replace("__TOKEN__", solution_token)
     (task / "task.toml").write_text(TASK_TOML.format(**fmt))
     (task / "environment" / "docker-compose.yaml").write_text(COMPOSE.format(**fmt))
     (task / "environment" / "Dockerfile").write_text(MAIN_DOCKERFILE.format(**fmt))
     (task / "tests" / "test.sh").write_text(TEST_SH)
     (task / "tests" / "fetch_result.py").write_text(FETCH_RESULT)
     (task / "tests" / "test.sh").chmod(0o755)
-    if external:
+    if solve is None:
         # The oracle plays the focal seat only; with the other side played from
         # outside it could never finish an episode, so these tasks have none.
         shutil.rmtree(task / "solution", ignore_errors=True)
         return
-    (task / "solution" / "solve.sh").write_text(
-        SOLVE_SH.replace("__SCHEMA__", base64.b64encode(json.dumps(schema).encode()).decode()))
+    (task / "solution" / "solve.sh").write_text(solve)
     (task / "solution" / "solve.sh").chmod(0o755)
 
 
