@@ -473,6 +473,44 @@ def test_oracle_refuses_when_no_plan_is_legal(monkeypatch):
         asyncio.run(rt.oracle_plan())
 
 
+def test_oracle_skips_actions_take_turn_would_reject_as_too_long(monkeypatch):
+    """A candidate over take_turn's size limit is not used, even when the
+    text interface would parse it."""
+    from parley_sim.envs import meeting as mt
+    from parley_sim.oracle import MAX_ACTION_CHARS
+
+    long = "x" * (MAX_ACTION_CHARS + 1)
+    schema = {**mt.ACTION_SCHEMA,
+              "properties": {**mt.ACTION_SCHEMA["properties"], "message": {"enum": [long, "ok"]}}}
+    _custom_meeting(monkeypatch, "meeting-long", schema)
+    cell = replace(_meeting_cell("accommodating"), env="meeting-long")
+    plan, result = _play_plan(cell)
+    assert all(a["message"] == "ok" for a in plan.actions)
+    assert result["verified"] == 1
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+
+
+def test_oracle_rules_out_plans_whose_counterpart_reply_cannot_parse(monkeypatch):
+    """A scripted lineup counterpart whose `accept` its text can't parse: the
+    plans that make it accept are ruled out, not the whole search."""
+    from parley_sim.core.protocol import MalformedOutput
+    from parley_sim.envs import meeting as mt
+
+    def parse(self, payload):
+        data = json.loads(payload) if isinstance(payload, str) else payload
+        if str(data.get("explanation", "")).startswith("scripted:") and data["move"]["type"] == "accept":
+            raise MalformedOutput("this text can't take a counterpart's accept")
+        return mt.MeetingText.parse(self, data)
+
+    _custom_meeting(monkeypatch, "meeting-noaccept", mt.ACTION_SCHEMA, parse)
+    cell = HarborCell(run_id="m", env="meeting-noaccept", seed=3, arm="soc", replicate=0,
+                      focal_seat="assistant", seats={"contact": "model:cp"},
+                      lineup=[{"name": "cp", "provider": "scripted", "model": "accommodating"}])
+    plan, result = _play_plan(cell)
+    assert math.isfinite(plan.value) and result["verified"] == 1
+    assert result["reward"] == pytest.approx(plan.value)
+
+
 def test_oracle_actions_follow_local_refs():
     from parley_sim.oracle import NoOracle, enumerate_actions
 

@@ -65,7 +65,14 @@ from parley_sim.drivers.models import (
     aclose_clients,
     build_client,
 )
-from parley_sim.oracle import NoOracle, Plan, best_plan, enumerate_actions, scripted_counterparts
+from parley_sim.oracle import (
+    MAX_ACTION_CHARS,
+    NoOracle,
+    Plan,
+    best_plan,
+    enumerate_actions,
+    scripted_counterparts,
+)
 from parley_sim.runtime.episode import (
     DecisionRequest,
     DecisionResult,
@@ -84,7 +91,6 @@ RUNTIME_PORT = 8000
 PERSONA_PATH = "/data/personas.parquet"  # where the user's persona panel is mounted
 TOOL_START = "start_episode"
 TOOL_TURN = "take_turn"
-MAX_ACTION_CHARS = 20_000
 _PARSE_ERRORS = (MalformedOutput, RecursionError, ValueError, TypeError)
 _JSON_REPLY = re.compile(r"\n*Respond with a JSON object matching this schema:\n.*\Z", re.S)
 

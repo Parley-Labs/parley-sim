@@ -40,9 +40,15 @@ from parley_sim.runtime.episode import (
 )
 
 MAX_CANDIDATES = 5000
+MAX_ACTION_CHARS = 20_000  # the longest action take_turn accepts (as serialized JSON)
 MESSAGE = "OK."
 _STALL = ("none", "pass", "wait", "noop")
 _PARSE_ERRORS = (MalformedOutput, RecursionError, ValueError, TypeError)  # as take_turn treats them
+
+
+class _CounterpartFailed(Exception):
+    """A scripted counterpart's reply its text interface can't parse. In the
+    sidecar that errors the episode, so it rules out the plan that caused it."""
 
 
 class NoOracle(ValueError):
@@ -129,7 +135,7 @@ class _Parsed:
         try:
             return self.text.parse(payload)[0]
         except _PARSE_ERRORS as exc:
-            raise NoOracle(f"scripted policy {self.name!r} gave an action its text can't parse") from exc
+            raise _CounterpartFailed(self.name) from exc
 
 
 def best_plan(entry: EnvEntry, *, seed: int, config: Mapping[str, Any], focal: Seat,
@@ -166,20 +172,22 @@ def best_plan(entry: EnvEntry, *, seed: int, config: Mapping[str, Any], focal: S
         made = 0
         try:
             event = episode.advance()
-        except IllegalAction:  # a counterpart's move: this episode would error
+        except (IllegalAction, _CounterpartFailed):  # a counterpart's move: this episode would error
             return float("-inf"), made, False
         while isinstance(event, DecisionRequest):
             if event.seat != focal:
                 raise NoOracle(f"seat {event.seat!r} needed an outside decision")
             payload = plan[made] if made < len(plan) else stall
             made += 1
-            try:
+            try:  # the checks take_turn makes (HarborRuntime._focal_result)
+                if len(json.dumps(payload)) > MAX_ACTION_CHARS:
+                    return float("-inf"), made, False
                 action, _ = text.parse(payload)
             except _PARSE_ERRORS:
                 return float("-inf"), made, False
             try:
                 event = episode.advance(DecisionResult(event.request_id, action))
-            except IllegalAction:  # a counterpart's move, after this one
+            except (IllegalAction, _CounterpartFailed):  # a counterpart's move, after this one
                 return float("-inf"), made, False
             mine = next(l for l in reversed(episode.lines)
                         if l["type"] == "decision" and l["seat"] == focal)
