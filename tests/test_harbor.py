@@ -3,6 +3,8 @@
 import asyncio
 import json
 import math
+import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -509,6 +511,64 @@ def test_oracle_rules_out_plans_whose_counterpart_reply_cannot_parse(monkeypatch
     plan, result = _play_plan(cell)
     assert math.isfinite(plan.value) and result["verified"] == 1
     assert result["reward"] == pytest.approx(plan.value)
+
+
+def _run_solve_sh(tmp_path: Path, cell: HarborCell) -> tuple[subprocess.CompletedProcess, dict]:
+    """Export `cell`, serve its sidecar on a local port and run the task's own
+    solve.sh against it. Returns the script's run and the sidecar's result."""
+    import socket
+    import threading
+
+    import uvicorn
+
+    task = export_task(tmp_path, cell, chash="x", wheel=_wheel(tmp_path))
+    compose = (task / "environment" / "docker-compose.yaml").read_text()
+    sol = compose.split('PARLEY_SOLUTION_TOKEN: "')[1].split('"')[0]
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=sol))
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(create_runtime_app(rt), log_level="warning"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        for _ in range(200):
+            if server.started:
+                break
+            time.sleep(0.05)
+        script = (task / "solution" / "solve.sh").read_text().replace(
+            "parley-runtime:8000", f"127.0.0.1:{port}")
+        run = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=300)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    return run, rt.result()
+
+
+def test_oracle_solve_sh_plays_the_plan(tmp_path: Path):
+    run, result = _run_solve_sh(tmp_path, _meeting_cell("picky"))
+    assert run.returncode == 0, run.stderr
+    assert "expected reward" in run.stdout
+    assert result["completed"] == 1 and result["verified"] == 1
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+
+
+def test_oracle_solve_sh_falls_back_to_the_plumbing_check(tmp_path: Path, monkeypatch):
+    """No plan for the task (409 at /oracle): solve.sh still plays the episode
+    to its end, as the plumbing check does, instead of failing first."""
+    from parley_sim.envs import meeting as mt
+
+    busy = next(s for s in mt.SLOTS if s not in mt.MeetingScheduling().generate(3, {}).free["assistant"])
+    schema = {"type": "object", "required": ["message", "move"],
+              "properties": {"message": {"type": "string"},
+                             "move": {"type": "object", "required": ["type", "slot"],
+                                      "properties": {"type": {"const": "propose"},
+                                                     "slot": {"const": busy}}}}}
+    _custom_meeting(monkeypatch, "meeting-busy-sh", schema)
+    run, result = _run_solve_sh(tmp_path, replace(_meeting_cell("stubborn", seed=3), env="meeting-busy-sh"))
+    assert run.returncode == 0, run.stderr
+    assert "playing the plumbing check" in run.stdout
+    assert result["completed"] == 1
 
 
 def test_oracle_actions_follow_local_refs():

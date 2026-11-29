@@ -693,6 +693,30 @@ if result["problems"]:
     print("problems:", result["problems"])
 """
 
+# The smallest action a schema allows, preferring a no-op move (shared by both
+# solve.sh scripts below).
+_MINIMAL = '''\
+def minimal(s):
+    if "const" in s:
+        return s["const"]
+    if "enum" in s:
+        return next((x for x in ("none", "pass", "wait", "noop") if x in s["enum"]), s["enum"][0])
+    for key in ("anyOf", "oneOf"):
+        if key in s:
+            return minimal(s[key][0])
+    kind = s.get("type")
+    if kind == "object":
+        props = s.get("properties", {})
+        return {k: minimal(props.get(k, {})) for k in s.get("required", [])}
+    if kind in ("integer", "number"):
+        return s.get("minimum", 0)
+    if kind == "boolean":
+        return False
+    if kind == "array":
+        return []
+    return "Plumbing check."
+'''
+
 # For tasks with a model counterpart. A plumbing check, not a player: every turn
 # submits the smallest action the schema allows (preferring a no-op move), so the
 # episode runs to its end.
@@ -716,26 +740,7 @@ def tool(name, **args):
     out = call("tools/call", {{"name": name, "arguments": args}})["result"]
     return "".join(c.get("text", "") for c in out["content"])
 
-def minimal(s):
-    if "const" in s:
-        return s["const"]
-    if "enum" in s:
-        return next((x for x in ("none", "pass", "wait", "noop") if x in s["enum"]), s["enum"][0])
-    for key in ("anyOf", "oneOf"):
-        if key in s:
-            return minimal(s[key][0])
-    kind = s.get("type")
-    if kind == "object":
-        props = s.get("properties", {{}})
-        return {{k: minimal(props.get(k, {{}})) for k in s.get("required", [])}}
-    if kind in ("integer", "number"):
-        return s.get("minimum", 0)
-    if kind == "boolean":
-        return False
-    if kind == "array":
-        return []
-    return "Plumbing check."
-
+{_MINIMAL}
 call("initialize", {{"protocolVersion": "2025-06-18", "capabilities": {{}},
                     "clientInfo": {{"name": "oracle", "version": "0"}}}})
 text = tool("{TOOL_START}")
@@ -750,15 +755,17 @@ PY
 
 # The reference solution, for tasks whose counterparts are all scripted: it
 # asks the sidecar for the best plan found (token-guarded, see `/oracle`) and
-# plays it through the agent's own tools.
+# plays it through the agent's own tools. When the sidecar finds no plan (409),
+# it plays the plumbing check instead, so the episode still runs to its end.
 ORACLE_SOLVE_SH = f"""\
 #!/bin/bash
 set -euo pipefail
 python3 - <<'PY'
-import json, urllib.request
+import base64, json, urllib.error, urllib.request
 
 BASE = "http://{RUNTIME_SERVICE}:{RUNTIME_PORT}"
 HEAD = {{"content-type": "application/json", "accept": "application/json, text/event-stream"}}
+SCHEMA = json.loads(base64.b64decode("__SCHEMA__"))
 
 def call(method, params, i=[0]):
     i[0] += 1
@@ -770,20 +777,29 @@ def tool(name, **args):
     out = call("tools/call", {{"name": name, "arguments": args}})["result"]
     return "".join(c.get("text", "") for c in out["content"])
 
+{_MINIMAL}
 req = urllib.request.Request(BASE + "/oracle", headers={{"x-parley-token": "__TOKEN__"}})
-with urllib.request.urlopen(req, timeout=900) as r:
-    plan = json.load(r)
-print(f"plan: {{len(plan['actions'])}} turns, expected reward {{plan['value']:g}}")
+try:
+    with urllib.request.urlopen(req, timeout=900) as r:
+        plan = json.load(r)
+except urllib.error.HTTPError as exc:
+    if exc.code != 409:
+        raise
+    plan = None
+    print("no plan for this task (" + exc.read().decode(errors="replace") + "): playing the plumbing check")
+else:
+    print(f"plan: {{len(plan['actions'])}} turns, expected reward {{plan['value']:g}}")
 call("initialize", {{"protocolVersion": "2025-06-18", "capabilities": {{}},
                     "clientInfo": {{"name": "oracle", "version": "0"}}}})
 text = tool("{TOOL_START}")
 print(text)
-for action in plan["actions"]:
+actions = plan["actions"] if plan is not None else [minimal(SCHEMA)] * 200
+for action in actions:
     if "Do not call any more tools" in text:
         break
     text = tool("{TOOL_TURN}", action=action)
     print(text)
-if "Do not call any more tools" not in text:
+if plan is not None and "Do not call any more tools" not in text:
     raise SystemExit("the plan ended before the episode did")
 PY
 """
@@ -932,7 +948,8 @@ def _write_task(task: Path, cell: HarborCell, *, wheel: Path | None, image: str 
         else:
             solution_token = secrets.token_urlsafe(24)
             fmt["extra_env"] += f'      PARLEY_SOLUTION_TOKEN: "{solution_token}"\n'
-            solve = ORACLE_SOLVE_SH.replace("__TOKEN__", solution_token)
+            solve = ORACLE_SOLVE_SH.replace("__TOKEN__", solution_token).replace(
+                "__SCHEMA__", base64.b64encode(json.dumps(schema).encode()).decode())
     (task / "task.toml").write_text(TASK_TOML.format(**fmt))
     (task / "environment" / "docker-compose.yaml").write_text(COMPOSE.format(**fmt))
     (task / "environment" / "Dockerfile").write_text(MAIN_DOCKERFILE.format(**fmt))

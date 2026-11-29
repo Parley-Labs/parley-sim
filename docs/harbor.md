@@ -54,7 +54,9 @@ Each task's `solution/solve.sh` is what Harbor's oracle agent runs:
   against that counterpart, which is below 1 when the counterpart never
   concedes the agent's best mutually acceptable deal. The search tries every
   single move at every turn, then improves one turn at a time; it is not
-  proven optimal.
+  proven optimal. If it finds no plan (a custom environment where no move
+  sequence completes the episode), `/oracle` answers 409 and `solve.sh` plays
+  the plumbing check below instead.
 - **Model counterparts:** a plumbing check, not a solution. It submits the
   smallest action the schema allows each turn and plays the episode to its end.
 - **Counterparts played by Harbor's simulated user:** none (see below).
