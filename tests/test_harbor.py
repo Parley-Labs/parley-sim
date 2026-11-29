@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 from dataclasses import replace
 from pathlib import Path
 
@@ -388,6 +389,88 @@ def test_oracle_plan_scores_what_it_promised(cell: HarborCell, seed_secret):
     # One planned action per decision the agent made: none left over, none missing.
     mine = [l for l in result["trace"] if l["type"] == "decision" and l["seat"] == cell.focal_seat]
     assert len(mine) == len(plan.actions)
+
+
+def _custom_meeting(monkeypatch, name: str, schema, parse=None):
+    """meeting_scheduling with another model-facing action format, registered
+    under `name` so the sidecar can load it."""
+    from parley_sim.envs import meeting as mt
+
+    class Text(mt.MeetingText):
+        action_schema = schema
+
+    if parse is not None:
+        Text.parse = parse
+    entry = replace(envs.get("meeting_scheduling"), text=Text)
+    monkeypatch.setitem(envs._registered, name, entry)
+    return entry
+
+
+def _play_plan(cell: HarborCell):
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=TOKEN))
+    plan = asyncio.run(rt.oracle_plan())
+    text = asyncio.run(rt.start())
+    for action in plan.actions:
+        text = asyncio.run(rt.take_turn(action))
+    assert "Do not call any more tools" in text
+    return plan, rt.result()
+
+
+def test_oracle_plays_actions_through_the_text_interface(monkeypatch):
+    """A text interface whose model-facing actions differ from the env's: the
+    search parses them as take_turn does, and the plan keeps the payloads."""
+    from parley_sim.envs import meeting as mt
+
+    def parse(self, payload):
+        data = json.loads(payload) if isinstance(payload, str) else payload
+        return mt.MeetingText.parse(self, {"message": "", "move": {"type": data["kind"]}})
+
+    schema = {"type": "object", "required": ["kind"],
+              "properties": {"kind": {"enum": ["none", "accept", "give_up"]}}}
+    _custom_meeting(monkeypatch, "meeting-kind", schema, parse)
+    cell = replace(_meeting_cell("accommodating"), env="meeting-kind")
+    plan, result = _play_plan(cell)
+    assert all(set(a) == {"kind"} for a in plan.actions)
+    assert result["verified"] == 1 and result["reward"] == pytest.approx(plan.value)
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+
+
+def test_oracle_stall_is_a_move_legal_throughout(monkeypatch):
+    """No no-op in the schema, and its first move is illegal at the start: the
+    stall is a move that is legal for the whole episode."""
+    from parley_sim.envs import meeting as mt
+
+    schema = {"type": "object", "required": ["message", "move"],
+              "properties": {"message": {"type": "string"},
+                             "move": {"type": "object", "required": ["type", "slot"],
+                                      "properties": {"type": {"const": "propose"},
+                                                     "slot": {"enum": list(mt.SLOTS)}}}}}
+    _custom_meeting(monkeypatch, "meeting-propose", schema)
+    inst = mt.MeetingScheduling().generate(1, {})
+    assert mt.SLOTS[0] not in inst.free["assistant"]  # the case the review reproduced
+    cell = replace(_meeting_cell("stubborn", seed=1), env="meeting-propose")
+    plan, result = _play_plan(cell)
+    assert math.isfinite(plan.value) and result["reward"] == pytest.approx(plan.value)
+    assert result["verified"] == 1
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+
+
+def test_oracle_refuses_when_no_plan_is_legal(monkeypatch):
+    """Every move is illegal: NoOracle (409 at /oracle), never a non-finite plan."""
+    from parley_sim.envs import meeting as mt
+    from parley_sim.oracle import NoOracle
+
+    busy = next(s for s in mt.SLOTS if s not in mt.MeetingScheduling().generate(3, {}).free["assistant"])
+    schema = {"type": "object", "required": ["message", "move"],
+              "properties": {"message": {"type": "string"},
+                             "move": {"type": "object", "required": ["type", "slot"],
+                                      "properties": {"type": {"const": "propose"},
+                                                     "slot": {"const": busy}}}}}
+    _custom_meeting(monkeypatch, "meeting-busy", schema)
+    cell = replace(_meeting_cell("stubborn", seed=3), env="meeting-busy")
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=TOKEN))
+    with pytest.raises(NoOracle):
+        asyncio.run(rt.oracle_plan())
 
 
 def test_oracle_actions_follow_local_refs():

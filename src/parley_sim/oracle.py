@@ -5,29 +5,44 @@ the focal seat's moves. `best_plan` searches the focal seat's move sequences by
 replaying the episode, and returns the best one it finds for a reward metric.
 
 The search is generic: candidate moves are enumerated from the environment's
-action schema (every finite combination of its enums and consts), and plans are
-built from a "stall" move. It tries every plan that makes one candidate move at
-one turn and stalls otherwise, then improves the best of them one turn at a
-time until nothing improves. It is not guaranteed optimal for every
-environment; `Plan.value` is what the plan scores, checked by replay.
+action schema (every finite combination of its enums and consts), and each is
+played as the agent's `take_turn` plays it (parsed by the text interface, then
+applied). Plans are built from a "stall" move: a no-op if the schema has one
+that is legal throughout, else the first candidate that is. It tries every
+plan that makes one candidate move at one turn and stalls otherwise, then
+improves the best of them one turn at a time until nothing improves.
+
+The search covers as many decisions as the episode makes when the agent only
+stalls. In the built-in environments stalling never ends an episode, so that
+is every decision an episode can have; in an environment where stalling ends
+it early, later decisions are filled with the stall move, not searched. It is
+not guaranteed optimal; `Plan.value` is what the plan scores, checked by replay.
 """
 
 from __future__ import annotations
 
 import itertools
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from parley_sim.core.protocol import JSON, IllegalAction, Seat
+from parley_sim.core.protocol import JSON, IllegalAction, MalformedOutput, Seat
 from parley_sim.core.schema import inline_refs
 from parley_sim.envs import EnvEntry
-from parley_sim.runtime.episode import Episode, EpisodeComplete, EpisodeSpec
+from parley_sim.runtime.episode import (
+    DecisionRequest,
+    DecisionResult,
+    Episode,
+    EpisodeComplete,
+    EpisodeSpec,
+)
 
 MAX_CANDIDATES = 5000
 MESSAGE = "OK."
 _STALL = ("none", "pass", "wait", "noop")
+_PARSE_ERRORS = (MalformedOutput, RecursionError, ValueError, TypeError)  # as take_turn treats them
 
 
 class NoOracle(ValueError):
@@ -88,64 +103,106 @@ def enumerate_actions(schema: JSON, limit: int = MAX_CANDIDATES) -> list[JSON]:
     return out
 
 
-def _stall(candidates: list[JSON]) -> JSON:
-    """A move that changes nothing, if the schema has one."""
+def _stall_order(candidates: list[JSON]) -> list[JSON]:
+    """Candidates to try as the move that fills turns the plan doesn't use:
+    no-op moves first (fewest fields first: `{"type": "none"}`, not
+    `{"type": "none", "slot": ...}`), then the rest in schema order."""
     def kind(a: JSON) -> Any:
         move = a.get("move") if isinstance(a.get("move"), dict) else a
         return move.get("type") if isinstance(move, dict) else None
-    plain = [a for a in candidates if kind(a) in _STALL]
-    # The fewest fields: `{"type": "none"}`, not `{"type": "none", "slot": ...}`.
-    return min(plain, key=lambda a: len(json.dumps(a))) if plain else candidates[0]
+    plain = sorted((a for a in candidates if kind(a) in _STALL), key=lambda a: len(json.dumps(a)))
+    return plain + [a for a in candidates if kind(a) not in _STALL]
 
 
-class _Scripted:
-    name = "oracle"
+class _Parsed:
+    """A scripted policy whose actions go through the text interface, as a
+    scripted lineup entry's do in the sidecar (`ScriptedSeat`)."""
 
-    def __init__(self, plan: list[JSON], stall: JSON):
-        self.plan, self.stall, self.i = plan, stall, 0
-        self.params: JSON = {}
+    def __init__(self, policy: Any, text: Any):
+        self.policy, self.text = policy, text
+        self.name, self.params = policy.name, policy.params
 
     def decide(self, observation: JSON) -> JSON:
-        action = self.plan[self.i] if self.i < len(self.plan) else self.stall
-        self.i += 1
-        return action
+        self.text.render(observation)
+        payload = json.dumps({**self.policy.decide(observation),
+                              "explanation": f"scripted:{self.policy.name}"})
+        try:
+            return self.text.parse(payload)[0]
+        except _PARSE_ERRORS as exc:
+            raise NoOracle(f"scripted policy {self.name!r} gave an action its text can't parse") from exc
 
 
 def best_plan(entry: EnvEntry, *, seed: int, config: Mapping[str, Any], focal: Seat,
-              counterparts: Mapping[Seat, str], metric: str) -> Plan:
+              counterparts: Mapping[Seat, str], metric: str,
+              parsed_counterparts: frozenset[Seat] = frozenset()) -> Plan:
     """The best plan found for the focal seat, with an action for every focal
     decision the episode makes. `counterparts` maps each other seat to its
-    scripted policy name."""
+    scripted policy name; those in `parsed_counterparts` act through the text
+    interface (scripted lineup entries).
+
+    Each focal action is played as `take_turn` plays it: parsed by the text
+    interface, then applied. A plan with a move that can't be parsed or
+    applied is not a plan. The search covers as many decisions as the episode
+    makes when the focal seat only stalls; decisions past that, if a plan's
+    episode runs longer, are filled with the stall move, not searched. Raises
+    NoOracle when no plan completes the episode with a defined reward."""
     env = entry.env()
-    candidates = enumerate_actions(entry.text().action_schema)
-    stall = _stall(candidates)
+    text = entry.text()
+    candidates = enumerate_actions(text.action_schema)
     sims = 0
 
-    def play(plan: list[JSON]) -> tuple[float, int]:
+    def play(plan: list[JSON], stall: JSON) -> tuple[float, int, bool]:
+        """(reward, focal decisions made, whether every focal action was used)."""
         nonlocal sims
         sims += 1
-        me = _Scripted(plan, stall)
-        policies: dict[Seat, Any] = {s: entry.make_policy(name, s) for s, name in counterparts.items()}
-        policies[focal] = me
+        policies: dict[Seat, Any] = {}
+        for s, name in counterparts.items():
+            p = entry.make_policy(name, s)
+            policies[s] = _Parsed(p, entry.text()) if s in parsed_counterparts else p
         seats = {s: f"policy:{p.name}" for s, p in policies.items()}
+        seats[focal] = "oracle"
         episode = Episode(env, EpisodeSpec(seed=seed, seats=seats, config=dict(config),
                                            focal_seat=focal), policies)
+        made = 0
         try:
             event = episode.advance()
-        except IllegalAction:  # a move this seat can't make here: not a plan
-            return float("-inf"), me.i
-        if not isinstance(event, EpisodeComplete):
-            raise NoOracle("a counterpart needed an outside decision")
+        except IllegalAction:  # a counterpart's move: this episode would error
+            return float("-inf"), made, False
+        while isinstance(event, DecisionRequest):
+            if event.seat != focal:
+                raise NoOracle(f"seat {event.seat!r} needed an outside decision")
+            payload = plan[made] if made < len(plan) else stall
+            made += 1
+            try:
+                action, _ = text.parse(payload)
+            except _PARSE_ERRORS:
+                return float("-inf"), made, False
+            try:
+                event = episode.advance(DecisionResult(event.request_id, action))
+            except IllegalAction:  # a counterpart's move, after this one
+                return float("-inf"), made, False
+            mine = next(l for l in reversed(episode.lines)
+                        if l["type"] == "decision" and l["seat"] == focal)
+            if mine["strike"] is not None:  # an illegal move: the env played a fallback
+                return float("-inf"), made, False
+        if not isinstance(event, EpisodeComplete) or event.status != "complete":
+            return float("-inf"), made, False
         value = entry.episode_metrics(episode.lines).get(metric)
-        return (float(value) if value is not None else float("-inf")), me.i
+        ok = value is not None and math.isfinite(value)
+        return (float(value) if ok else float("-inf")), made, True
 
-    _, turns = play([])  # the episode's length when the focal seat only stalls
-    best, best_value = [stall] * turns, play([stall] * turns)[0]
+    for stall in _stall_order(candidates):  # a stall move that is legal throughout
+        _, turns, ok = play([], stall)
+        if ok:
+            break
+    else:
+        raise NoOracle("no move can be repeated for a whole episode")
+    best, best_value = [stall] * turns, play([stall] * turns, stall)[0]
     for k in range(turns):  # one move at one turn
         for a in candidates:
             plan = [stall] * turns
             plan[k] = a
-            v = play(plan)[0]
+            v = play(plan, stall)[0]
             if v > best_value:
                 best, best_value = plan, v
     improved = True
@@ -157,13 +214,15 @@ def best_plan(entry: EnvEntry, *, seed: int, config: Mapping[str, Any], focal: S
                     continue
                 plan = list(best)
                 plan[k] = a
-                v = play(plan)[0]
+                v = play(plan, stall)[0]
                 if v > best_value:
                     best, best_value, improved = plan, v, True
+    if not math.isfinite(best_value):
+        raise NoOracle("no plan completes the episode with a defined reward")
     # One action per decision the best plan's episode makes: moves can end it
     # sooner than stalling would, or (past the plan's end, where the replay
     # stalls) later.
-    _, decisions = play(best)
+    _, decisions, _ = play(best, stall)
     best = (best + [stall] * max(0, decisions - len(best)))[:decisions]
     return Plan(tuple(best), best_value, sims)
 

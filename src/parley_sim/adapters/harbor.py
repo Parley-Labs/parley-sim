@@ -453,9 +453,13 @@ class HarborRuntime:
         if self._plan is None:
             cell = self.config.cell
             counterparts = scripted_counterparts(cell.seats, self.lineup, cell.focal_seat)
+            # Scripted lineup entries act through the text interface here
+            # (ScriptedSeat), so they do in the search too.
+            parsed = frozenset(s for s in counterparts if cell.seats[s].startswith("model:"))
             self._plan = await asyncio.to_thread(
                 best_plan, self.entry, seed=self._seed(), config=cell.env_config,
-                focal=cell.focal_seat, counterparts=counterparts, metric=cell.reward_metric)
+                focal=cell.focal_seat, counterparts=counterparts, metric=cell.reward_metric,
+                parsed_counterparts=parsed)
         return self._plan
 
     async def aclose(self) -> None:
