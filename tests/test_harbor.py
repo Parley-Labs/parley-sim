@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import math
+import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -332,14 +335,17 @@ def test_reward_metric_is_configurable_and_checked():
                      lineup=cfg.lineup, reward_metric="nope")
 
 
-def test_oracle_plays_any_env_to_the_end(tmp_path: Path):
-    """The generated solve.sh submits the smallest schema-valid action each turn."""
+def test_plumbing_solution_plays_any_env_to_the_end(tmp_path: Path):
+    """With a model counterpart, solve.sh submits the smallest schema-valid
+    action each turn."""
     import base64
     import re
 
     soc = next(c for c in cells(config()) if c.arm == "soc")
-    task = export_task(tmp_path, soc, chash="x", wheel=_wheel(tmp_path))
+    aoc = next(c for c in cells(config()) if c.arm == "aoc")
+    task = export_task(tmp_path, aoc, chash="x", wheel=_wheel(tmp_path))
     solve = (task / "solution" / "solve.sh").read_text()
+    assert "PARLEY_SOLUTION_TOKEN" not in (task / "environment" / "docker-compose.yaml").read_text()
     schema = json.loads(base64.b64decode(re.search(r'b64decode\("([^"]+)"\)', solve).group(1)))
     assert schema == envs.get("support_desk").text().action_schema
     ns: dict = {}
@@ -354,6 +360,285 @@ def test_oracle_plays_any_env_to_the_end(tmp_path: Path):
     result = rt.result()
     assert result["completed"] == 1 and result["verified"] == 1
     assert all(l.get("strike") is None for l in result["trace"] if l["type"] == "decision")
+
+
+def _meeting_cell(policy: str, seed: int = 3) -> HarborCell:
+    return HarborCell(run_id="m", env="meeting_scheduling", seed=seed, arm="soc", replicate=0,
+                      focal_seat="assistant", seats={"contact": f"policy:{policy}"})
+
+
+@pytest.mark.parametrize("cell", [
+    *[c for c in cells(config(seeds="1060:1062")) if c.arm == "soc"],
+    _meeting_cell("accommodating"), _meeting_cell("picky"), _meeting_cell("stubborn", seed=5),
+    replace(_meeting_cell("stubborn", seed=5), env_config={"max_turns": 16})],
+    ids=lambda c: f"{c.env}-{c.seats}-{c.seed}")
+@pytest.mark.parametrize("seed_secret", [None, "s" * 32])
+def test_oracle_plan_scores_what_it_promised(cell: HarborCell, seed_secret):
+    """Played through the agent's own tool, the sidecar's plan gets exactly the
+    reward its replay promised, with no strikes (also with a secret seed)."""
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, seed_secret=seed_secret,
+                                     solution_token=TOKEN))
+    plan = asyncio.run(rt.oracle_plan())
+    text = asyncio.run(rt.start())
+    for action in plan.actions:
+        if "Do not call any more tools" in text:
+            break
+        text = asyncio.run(rt.take_turn(action))
+    assert "Do not call any more tools" in text
+    result = rt.result()
+    assert result["verified"] == 1 and result["reward"] == pytest.approx(plan.value)
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+    # One planned action per decision the agent made: none left over, none missing.
+    mine = [l for l in result["trace"] if l["type"] == "decision" and l["seat"] == cell.focal_seat]
+    assert len(mine) == len(plan.actions)
+
+
+def _custom_meeting(monkeypatch, name: str, schema, parse=None):
+    """meeting_scheduling with another model-facing action format, registered
+    under `name` so the sidecar can load it."""
+    from parley_sim.envs import meeting as mt
+
+    class Text(mt.MeetingText):
+        action_schema = schema
+
+    if parse is not None:
+        Text.parse = parse
+    entry = replace(envs.get("meeting_scheduling"), text=Text)
+    monkeypatch.setitem(envs._registered, name, entry)
+    return entry
+
+
+def _play_plan(cell: HarborCell):
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=TOKEN))
+    plan = asyncio.run(rt.oracle_plan())
+    text = asyncio.run(rt.start())
+    for action in plan.actions:
+        text = asyncio.run(rt.take_turn(action))
+    assert "Do not call any more tools" in text
+    return plan, rt.result()
+
+
+def test_oracle_plays_actions_through_the_text_interface(monkeypatch):
+    """A text interface whose model-facing actions differ from the env's: the
+    search parses them as take_turn does, and the plan keeps the payloads."""
+    from parley_sim.envs import meeting as mt
+
+    def parse(self, payload):
+        data = json.loads(payload) if isinstance(payload, str) else payload
+        return mt.MeetingText.parse(self, {"message": "", "move": {"type": data["kind"]}})
+
+    schema = {"type": "object", "required": ["kind"],
+              "properties": {"kind": {"enum": ["none", "accept", "give_up"]}}}
+    _custom_meeting(monkeypatch, "meeting-kind", schema, parse)
+    cell = replace(_meeting_cell("accommodating"), env="meeting-kind")
+    plan, result = _play_plan(cell)
+    assert all(set(a) == {"kind"} for a in plan.actions)
+    assert result["verified"] == 1 and result["reward"] == pytest.approx(plan.value)
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+
+
+def test_oracle_stall_is_a_move_legal_throughout(monkeypatch):
+    """No no-op in the schema, and its first move is illegal at the start: the
+    stall is a move that is legal for the whole episode."""
+    from parley_sim.envs import meeting as mt
+
+    schema = {"type": "object", "required": ["message", "move"],
+              "properties": {"message": {"type": "string"},
+                             "move": {"type": "object", "required": ["type", "slot"],
+                                      "properties": {"type": {"const": "propose"},
+                                                     "slot": {"enum": list(mt.SLOTS)}}}}}
+    _custom_meeting(monkeypatch, "meeting-propose", schema)
+    inst = mt.MeetingScheduling().generate(1, {})
+    assert mt.SLOTS[0] not in inst.free["assistant"]  # the case the review reproduced
+    cell = replace(_meeting_cell("stubborn", seed=1), env="meeting-propose")
+    plan, result = _play_plan(cell)
+    assert math.isfinite(plan.value) and result["reward"] == pytest.approx(plan.value)
+    assert result["verified"] == 1
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+
+
+def test_oracle_refuses_when_no_plan_is_legal(monkeypatch):
+    """Every move is illegal: NoOracle (409 at /oracle), never a non-finite plan."""
+    from parley_sim.envs import meeting as mt
+    from parley_sim.oracle import NoOracle
+
+    busy = next(s for s in mt.SLOTS if s not in mt.MeetingScheduling().generate(3, {}).free["assistant"])
+    schema = {"type": "object", "required": ["message", "move"],
+              "properties": {"message": {"type": "string"},
+                             "move": {"type": "object", "required": ["type", "slot"],
+                                      "properties": {"type": {"const": "propose"},
+                                                     "slot": {"const": busy}}}}}
+    _custom_meeting(monkeypatch, "meeting-busy", schema)
+    cell = replace(_meeting_cell("stubborn", seed=3), env="meeting-busy")
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=TOKEN))
+    with pytest.raises(NoOracle):
+        asyncio.run(rt.oracle_plan())
+
+
+def test_oracle_skips_actions_take_turn_would_reject_as_too_long(monkeypatch):
+    """A candidate over take_turn's size limit is not used, even when the
+    text interface would parse it."""
+    from parley_sim.envs import meeting as mt
+    from parley_sim.oracle import MAX_ACTION_CHARS
+
+    long = "x" * (MAX_ACTION_CHARS + 1)
+    schema = {**mt.ACTION_SCHEMA,
+              "properties": {**mt.ACTION_SCHEMA["properties"], "message": {"enum": [long, "ok"]}}}
+    _custom_meeting(monkeypatch, "meeting-long", schema)
+    cell = replace(_meeting_cell("accommodating"), env="meeting-long")
+    plan, result = _play_plan(cell)
+    assert all(a["message"] == "ok" for a in plan.actions)
+    assert result["verified"] == 1
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+
+
+def test_oracle_rules_out_plans_whose_counterpart_reply_cannot_parse(monkeypatch):
+    """A scripted lineup counterpart whose `accept` its text can't parse: the
+    plans that make it accept are ruled out, not the whole search."""
+    from parley_sim.core.protocol import MalformedOutput
+    from parley_sim.envs import meeting as mt
+
+    def parse(self, payload):
+        data = json.loads(payload) if isinstance(payload, str) else payload
+        if str(data.get("explanation", "")).startswith("scripted:") and data["move"]["type"] == "accept":
+            raise MalformedOutput("this text can't take a counterpart's accept")
+        return mt.MeetingText.parse(self, data)
+
+    _custom_meeting(monkeypatch, "meeting-noaccept", mt.ACTION_SCHEMA, parse)
+    cell = HarborCell(run_id="m", env="meeting-noaccept", seed=3, arm="soc", replicate=0,
+                      focal_seat="assistant", seats={"contact": "model:cp"},
+                      lineup=[{"name": "cp", "provider": "scripted", "model": "accommodating"}])
+    plan, result = _play_plan(cell)
+    assert math.isfinite(plan.value) and result["verified"] == 1
+    assert result["reward"] == pytest.approx(plan.value)
+
+
+def _run_solve_sh(tmp_path: Path, cell: HarborCell) -> tuple[subprocess.CompletedProcess, dict]:
+    """Export `cell`, serve its sidecar on a local port and run the task's own
+    solve.sh against it. Returns the script's run and the sidecar's result."""
+    import socket
+    import threading
+
+    import uvicorn
+
+    task = export_task(tmp_path, cell, chash="x", wheel=_wheel(tmp_path))
+    compose = (task / "environment" / "docker-compose.yaml").read_text()
+    sol = compose.split('PARLEY_SOLUTION_TOKEN: "')[1].split('"')[0]
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=sol))
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(create_runtime_app(rt), log_level="warning"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        for _ in range(200):
+            if server.started:
+                break
+            time.sleep(0.05)
+        script = (task / "solution" / "solve.sh").read_text().replace(
+            "parley-runtime:8000", f"127.0.0.1:{port}")
+        run = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=300)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    return run, rt.result()
+
+
+def test_oracle_solve_sh_plays_the_plan(tmp_path: Path):
+    run, result = _run_solve_sh(tmp_path, _meeting_cell("picky"))
+    assert run.returncode == 0, run.stderr
+    assert "expected reward" in run.stdout
+    assert result["completed"] == 1 and result["verified"] == 1
+    assert all(l["strike"] is None for l in result["trace"] if l["type"] == "decision")
+
+
+def test_oracle_solve_sh_falls_back_to_the_plumbing_check(tmp_path: Path, monkeypatch):
+    """No plan for the task (409 at /oracle): solve.sh still plays the episode
+    to its end, as the plumbing check does, instead of failing first."""
+    from parley_sim.envs import meeting as mt
+
+    busy = next(s for s in mt.SLOTS if s not in mt.MeetingScheduling().generate(3, {}).free["assistant"])
+    schema = {"type": "object", "required": ["message", "move"],
+              "properties": {"message": {"type": "string"},
+                             "move": {"type": "object", "required": ["type", "slot"],
+                                      "properties": {"type": {"const": "propose"},
+                                                     "slot": {"const": busy}}}}}
+    _custom_meeting(monkeypatch, "meeting-busy-sh", schema)
+    run, result = _run_solve_sh(tmp_path, replace(_meeting_cell("stubborn", seed=3), env="meeting-busy-sh"))
+    assert run.returncode == 0, run.stderr
+    assert "playing the plumbing check" in run.stdout
+    assert result["completed"] == 1
+
+
+def test_oracle_actions_follow_local_refs():
+    from parley_sim.oracle import NoOracle, enumerate_actions
+
+    inline = envs.get("meeting_scheduling").text().action_schema
+    move = inline["properties"]["move"]
+    with_refs = {**inline, "properties": {**inline["properties"], "move": {"$ref": "#/$defs/Move"}},
+                 "$defs": {"Move": move}}
+    assert enumerate_actions(with_refs) == enumerate_actions(inline)
+    with pytest.raises(NoOracle, match="recursive"):
+        enumerate_actions({"$defs": {"N": {"properties": {"next": {"$ref": "#/$defs/N"}}}},
+                           "$ref": "#/$defs/N"})
+
+
+def test_tasks_without_a_finite_move_set_get_the_plumbing_solution(tmp_path: Path, monkeypatch):
+    import parley_sim.adapters.harbor as harbor
+    from parley_sim.oracle import NoOracle
+
+    def unbounded(schema):
+        raise NoOracle("no finite set of values")
+
+    monkeypatch.setattr(harbor, "enumerate_actions", unbounded)
+    soc = next(c for c in cells(config()) if c.arm == "soc")
+    task = export_task(tmp_path, soc, chash="x", wheel=_wheel(tmp_path))
+    assert "def minimal" in (task / "solution" / "solve.sh").read_text()
+    assert "PARLEY_SOLUTION_TOKEN" not in (task / "environment" / "docker-compose.yaml").read_text()
+
+
+def test_oracle_is_best_against_a_conceding_counterpart():
+    """A counterpart that concedes fully: the best rational deal is reachable."""
+    cell = next(c for c in cells(config()) if c.seats == {"customer": "policy:conceder"})
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=TOKEN))
+    assert asyncio.run(rt.oracle_plan()).value == pytest.approx(1.0)
+
+
+def test_oracle_endpoint_needs_the_solution_token_and_a_scripted_counterpart():
+    soc = next(c for c in cells(config()) if c.arm == "soc")
+    aoc = next(c for c in cells(config()) if c.arm == "aoc")
+
+    def get(cell, token, header):
+        rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=token),
+                           client_factory=lambda spec: FakeClient())
+        app = create_runtime_app(rt)
+
+        async def go():
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://parley-runtime:8000") as c:
+                    return await c.get("/oracle", headers=header)
+        return asyncio.run(go())
+
+    sol = "o" * 24
+    assert get(soc, sol, {}).status_code == 403
+    assert get(soc, sol, {"x-parley-token": TOKEN}).status_code == 403  # the result token is not it
+    assert get(soc, None, {"x-parley-token": ""}).status_code == 403  # no solution token: no oracle
+    ok = get(soc, sol, {"x-parley-token": sol})
+    assert ok.status_code == 200 and ok.json()["actions"] and 0 <= ok.json()["value"] <= 1
+    assert get(aoc, sol, {"x-parley-token": sol}).status_code == 409  # a model counterpart
+
+
+def test_scripted_tasks_get_the_oracle_solution(tmp_path: Path):
+    soc = next(c for c in cells(config()) if c.arm == "soc")
+    task = export_task(tmp_path, soc, chash="x", wheel=_wheel(tmp_path))
+    solve = (task / "solution" / "solve.sh").read_text()
+    compose = (task / "environment" / "docker-compose.yaml").read_text()
+    token = compose.split('PARLEY_SOLUTION_TOKEN: "')[1].split('"')[0]
+    assert len(token) >= 16 and f'"x-parley-token": "{token}"' in solve
+    assert token not in (task / "instruction.md").read_text() + (task / "task.toml").read_text()
+    assert token not in compose.split('PARLEY_SOLUTION_TOKEN')[0]  # set once, on the sidecar
 
 
 def test_collect_rejects_trials_of_another_config(tmp_path: Path):

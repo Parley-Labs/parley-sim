@@ -42,9 +42,24 @@ whatever you run the tasks with.
 | `verified` | 1 when the trace replays exactly |
 
 The verifier also saves the full trace (`verifier/trace.jsonl`) and the
-episode's metrics (`verifier/result.json`). Each task's `solution/solve.sh`
-(Harbor's oracle agent) is a plumbing check, not a solution: it submits the
-smallest action the schema allows each turn and plays the episode to its end.
+episode's metrics (`verifier/result.json`).
+
+Each task's `solution/solve.sh` is what Harbor's oracle agent runs:
+
+- **Scripted counterparts:** a reference solution. Scripted counterparts are
+  deterministic, so the sidecar searches the agent's move sequences by
+  replaying the episode (`parley_sim.oracle`) and serves the best plan it
+  finds at `/oracle`, guarded by a token only `solve.sh` has. `solve.sh` plays
+  the plan through `take_turn`. Its reward is the best the search found
+  against that counterpart, which is below 1 when the counterpart never
+  concedes the agent's best mutually acceptable deal. The search tries every
+  single move at every turn, then improves one turn at a time; it is not
+  proven optimal. If it finds no plan (a custom environment where no move
+  sequence completes the episode), `/oracle` answers 409 and `solve.sh` plays
+  the plumbing check below instead.
+- **Model counterparts:** a plumbing check, not a solution. It submits the
+  smallest action the schema allows each turn and plays the episode to its end.
+- **Counterparts played by Harbor's simulated user:** none (see below).
 
 ## Export
 
