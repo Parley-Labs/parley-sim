@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +23,10 @@ class EnvEntry:
     # Whether chat text outside the episode reveals the seat's private information
     # (Harbor simulated-user trials, where the agent's chat reaches the other side).
     chat_leak: Callable[[Lines, Seat, str], bool] | None = None
+    # The highest `focal_surplus_share` any focal play can reach against scripted
+    # counterparts: (seed, env config, focal seat, {seat: policy name}) -> share,
+    # or None when it can't be computed. Harbor can scale rewards by it.
+    best_response: Callable[[int, Mapping[str, Any], Seat, Mapping[Seat, str]], float | None] | None = None
 
 
 _registered: dict[str, EnvEntry] = {}
@@ -35,12 +39,14 @@ def _builtin() -> dict[str, EnvEntry]:
     return {"support_desk": EnvEntry(sd.SupportDesk, sd.make_policy, sd.SupportDeskText,
                                      sd.AGENT, sdm.episode_metrics, sdm.METRIC_KINDS,
                                      sdm.decision_rows, sdm.claim_rows,
-                                     sdm.counterpart_opening),
+                                     sdm.counterpart_opening,
+                                     best_response=sd.best_response),
             "meeting_scheduling": EnvEntry(mt.MeetingScheduling, mt.make_policy, mt.MeetingText,
                                            mt.ASSISTANT, mt.episode_metrics, mt.METRIC_KINDS,
                                            mt.decision_rows,
                                            counterpart_opening=mt.counterpart_opening,
-                                           chat_leak=mt.chat_leak)}
+                                           chat_leak=mt.chat_leak,
+                                           best_response=mt.best_response)}
 
 
 def register(name: str, entry: EnvEntry) -> None:

@@ -30,6 +30,10 @@ Optional hooks unlock more:
 - `chat_leak`: `(trace_lines, seat, text) -> bool`, whether chat text outside
   the episode reveals the seat's private information. Used to count leaks in
   Harbor simulated-user trials ([harbor.md](harbor.md)).
+- `best_response`: `(seed, config, focal_seat, {seat: policy_name}) -> float | None`,
+  the highest `focal_surplus_share` any focal play can reach against those
+  scripted policies. It must be exact (never below what some play reaches).
+  Used for Harbor's `--reward-scale reachable` ([harbor.md](harbor.md)).
 - `describe_end` (a method on the environment): `(state, seat) -> str`, how the
   episode ended, told to tool-using agents (for example, the slot booked).
 

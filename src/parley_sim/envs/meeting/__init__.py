@@ -248,6 +248,44 @@ def make_policy(name: str, seat: Seat) -> Scheduler:
     return Scheduler(name, seat, **POLICIES[name])
 
 
+def best_response(seed: int, config: Mapping[str, Any], focal: Seat,
+                  counterparts: Mapping[Seat, str]) -> float | None:
+    """The highest `focal_surplus_share` any assistant play can reach against a
+    scripted contact (None for another focal seat or counterpart set).
+
+    Exact for these schedulers: a contact accepts the assistant's standing
+    proposal when it values it at least at a bar that only falls as the
+    episode goes on, and what it proposes never depends on the assistant's
+    moves. So the best outcome is either a slot proposed just before the
+    contact's last turn (when its bar is lowest), or a proposal of the
+    contact's, accepted on the assistant's next turn. Both are tried.
+    """
+    if focal != ASSISTANT or set(counterparts) != {CONTACT}:
+        return None
+    from parley_sim.envs.reach import play_plan
+
+    env = MeetingScheduling()
+    inst = env.generate(seed, config)
+    stall = {"message": "", "move": {"type": "none"}}
+
+    def booked(plan: dict[int, JSON]) -> str | None:
+        policy = make_policy(counterparts[CONTACT], CONTACT)
+        try:
+            return play_plan(env, inst, ASSISTANT, {CONTACT: policy}, plan, stall).slot
+        except IllegalAction:
+            return None
+
+    turns = inst.max_turns
+    plans = [{k: {"message": "", "move": {"type": "accept"}}} for k in range(1, turns, 2)]
+    last = max((t for t in range(2, turns) if t % 2 == 0), default=None)  # contact turns are even
+    if last is not None:
+        plans += [{last - 1: {"message": "", "move": {"type": "propose", "slot": s}}}
+                  for s in inst.free[ASSISTANT]]
+    mine = inst.free[ASSISTANT]
+    best = max((mine[slot] for plan in plans if (slot := booked(plan)) is not None), default=0)
+    return best / env.ground_truth(inst)["assistant_best"]
+
+
 # --- how a model plays a seat --------------------------------------------------
 ACTION_SCHEMA: JSON = {
     "type": "object", "additionalProperties": False, "required": ["message", "move"],

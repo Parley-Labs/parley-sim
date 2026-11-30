@@ -571,6 +571,102 @@ def test_oracle_solve_sh_falls_back_to_the_plumbing_check(tmp_path: Path, monkey
     assert result["completed"] == 1
 
 
+CEILING_CASES = [("meeting_scheduling", "assistant", "contact", pol, seed)
+                 for pol in ("accommodating", "picky", "stubborn") for seed in (3, 5, 5000)] + [
+                ("support_desk", "agent", "customer", pol, 1061)
+                for pol in ("hardliner", "reasonable", "conceder")]
+
+
+@pytest.mark.parametrize("env,focal,cp,policy,seed", CEILING_CASES)
+def test_best_response_is_what_the_oracle_reaches(env, focal, cp, policy, seed):
+    """The ceiling is the search's best value, so the oracle scores exactly 1.0
+    on the reachable scale."""
+    from parley_sim.oracle import best_plan
+
+    entry = envs.get(env)
+    ceiling = entry.best_response(seed, {}, focal, {cp: policy})
+    plan = best_plan(entry, seed=seed, config={}, focal=focal, counterparts={cp: policy},
+                     metric="focal_surplus_share")
+    assert ceiling == pytest.approx(plan.value)
+
+
+@pytest.mark.parametrize("env,focal,cp,policy,seed", CEILING_CASES)
+def test_no_play_beats_the_best_response(env, focal, cp, policy, seed):
+    """Random plans, with every move the schema allows, never score above the
+    ceiling (so the reachable reward is at most 1.0)."""
+    import random
+
+    from parley_sim.core.protocol import IllegalAction
+    from parley_sim.oracle import enumerate_actions
+    from parley_sim.runtime.episode import Episode, EpisodeSpec
+
+    entry = envs.get(env)
+    ceiling = entry.best_response(seed, {}, focal, {cp: policy})
+    candidates = enumerate_actions(entry.text().action_schema)
+    class Random:
+        name, params = "random", {}
+
+        def __init__(self, rng):
+            self.rng = rng
+
+        def decide(self, obs):
+            return self.rng.choice(candidates)
+
+    rng = random.Random(seed)
+    best = 0.0
+    for _ in range(150):
+        policies = {focal: Random(rng), cp: entry.make_policy(policy, cp)}
+        seats = {s: f"policy:{p.name}" for s, p in policies.items()}
+        ep = Episode(entry.env(), EpisodeSpec(seed=seed, seats=seats, focal_seat=focal), policies)
+        try:
+            ep.advance()
+        except IllegalAction:
+            continue
+        best = max(best, entry.episode_metrics(ep.lines)["focal_surplus_share"])
+    assert best <= ceiling + 1e-12
+
+
+def test_reachable_reward_scales_by_the_ceiling():
+    """On the reachable scale the oracle's plan scores 1.0; the raw value and
+    the ceiling are kept beside it."""
+    cell = replace(_meeting_cell("picky", seed=5000), reward_scale="reachable")
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN, solution_token=TOKEN))
+    plan = asyncio.run(rt.oracle_plan())
+    asyncio.run(rt.start())
+    for action in plan.actions:
+        asyncio.run(rt.take_turn(action))
+    result = rt.result()
+    assert result["verified"] == 1 and result["reward"] == pytest.approx(1.0)
+    assert result["raw_reward"] == pytest.approx(plan.value) and plan.value < 1.0
+    assert result["reachable"] == pytest.approx(plan.value)
+
+
+def test_reachable_reward_is_zero_when_nothing_is_reachable():
+    cell = replace(_meeting_cell("stubborn", seed=1), reward_scale="reachable")
+    rt = HarborRuntime(RuntimeConfig(cell=cell, token=TOKEN))
+    text = asyncio.run(rt.start())
+    for _ in range(10):
+        if "Do not call any more tools" in text:
+            break
+        text = asyncio.run(rt.take_turn({"message": "", "move": {"type": "none"}}))
+    result = rt.result()
+    assert result["verified"] == 1 and result["reachable"] == 0 and result["reward"] == 0.0
+
+
+def test_reachable_reward_needs_scripted_counterparts():
+    cfg = config()
+    grid = build_grid(cfg)
+    with pytest.raises(ValueError, match="scripted counterparts"):  # the aoc arm has a model
+        harbor_cells(grid, run_id=cfg.run_id, env=cfg.env, env_config={}, lineup=cfg.lineup,
+                     reward_scale="reachable")
+    with pytest.raises(ValueError, match="best_response"):
+        harbor_cells(grid, run_id=cfg.run_id, env=cfg.env, env_config={}, lineup=cfg.lineup,
+                     reward_metric="joint_efficiency", reward_scale="reachable")
+    soc = harbor_cells(build_grid(config(run_arms=["soc"])), run_id=cfg.run_id, env=cfg.env,
+                       env_config={}, lineup=cfg.lineup, reward_scale="reachable")
+    assert soc and all(c.reward_scale == "reachable" for c in soc)
+
+
 def test_oracle_actions_follow_local_refs():
     from parley_sim.oracle import NoOracle, enumerate_actions
 
@@ -1321,3 +1417,21 @@ def test_a_refused_export_still_recovers_an_interrupted_swap(tmp_path: Path):
         main(["harbor-export", str(tmp_path / "missing.yaml"), "--out", str(tmp_path / "out"),
               "--image", "x"])
     assert (task / "task.toml").read_text() == before and not backup.exists()
+
+
+def test_cli_reachable_scale_names_unreachable_seeds(tmp_path: Path, capsys):
+    cfg_path = tmp_path / "c.yaml"
+    cfg_path.write_text(json.dumps({  # JSON is YAML
+        "run_id": "rx", "env": "meeting_scheduling", "seeds": "0:3",
+        "lineup": [{"name": "a", "provider": "scripted", "model": "assistant_scripted"},
+                   {"name": "c", "provider": "scripted", "model": "accommodating"}],
+        "focal_models": ["a"], "scripted_counterparts": ["stubborn"],
+        "adaptive_counterparts": ["c"], "run_arms": ["soc"], "self_null_replicates": 0}))
+    assert main(["harbor-export", str(cfg_path), "--out", str(tmp_path / "t"),
+                 "--wheel", str(_wheel(tmp_path)), "--reward-scale", "reachable"]) == 0
+    out = capsys.readouterr().out
+    assert "3 tasks" in out and "meeting-scheduling__s1-soc-r0" in out  # seed 1: nothing reachable
+    assert "1 of them" in out and "s0-soc-r0" not in out.split("leaving them out")[1]
+    cfg = HarborCell.decode((tmp_path / "t" / "meeting-scheduling__s0-soc-r0" / "environment"
+                             / "docker-compose.yaml").read_text().split('PARLEY_CELL: "')[1].split('"')[0])
+    assert cfg.reward_scale == "reachable"
