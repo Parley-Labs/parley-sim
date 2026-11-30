@@ -173,6 +173,16 @@ def harbor_cells(grid: list[Any], *, run_id: str, env: str, env_config: dict[str
         if unscripted:
             raise ValueError(f"a reachable reward needs scripted counterparts; arms {unscripted} "
                              "have model counterparts (export only the scripted arm: run_arms: [soc])")
+        # The environment must have a ceiling for each cell's focal seat and
+        # counterparts; otherwise every verified episode would score 0.
+        best = entry.best_response
+        unsupported = sorted({f"{c.focal_seat} vs {sorted(c.seats.values())}" for c in out
+                              if best is None or best(c.seed, c.env_config, c.focal_seat,
+                                                      {s: label.split(":", 1)[1]
+                                                       for s, label in c.seats.items()}) is None})
+        if unsupported:
+            raise ValueError(f"{env} has no reachable ceiling for {', '.join(unsupported)}; "
+                             "export these with --reward-scale raw")
     if external_arm:
         if external_arm in {c.arm for c in out} | {"soc", "aoc"}:
             raise ValueError(f"arm {external_arm!r} already exists in the config, or is reserved")

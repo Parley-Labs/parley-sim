@@ -37,7 +37,7 @@ whatever you run the tasks with.
 | key | meaning |
 |---|---|
 | `reward` | The episode metric chosen with `--reward-metric` (default `focal_surplus_share`, as in local runs; negative for a deal below the agent's walk-away). 0 if the episode didn't finish or verify, or the metric is undefined. With `--reward-scale reachable`, see below. |
-| `raw_reward`, `reachable` | With `--reward-scale reachable` only: the unscaled `focal_surplus_share`, and the most any play could reach against these counterparts. |
+| `raw_reward`, `reachable` | With `--reward-scale reachable`, for an episode that finished and verified: the unscaled `focal_surplus_share`, and the most any play could reach against these counterparts. Absent otherwise, so read them as optional. |
 | `no_deal` | 1 when the episode finished without a deal (with the default metric, its reward is then 0). Only for environments with a `deal` metric. |
 | `completed` | 1 when the episode reached its end |
 | `verified` | 1 when the trace replays exactly |
@@ -51,7 +51,7 @@ scripted counterpart may never concede that far: a `stubborn` contact only
 agrees to slots it rates highly. So even perfect play can score below 1. With
 this option the reward is `focal_surplus_share` divided by the most any play
 can reach against that counterpart, so the best play scores 1.0 and no play
-scores more. The environment computes that ceiling exactly from its scripted
+scores more (on tasks where some deal is reachable). The environment computes that ceiling exactly from its scripted
 policies (`EnvEntry.best_response`; see each environment's `best_response`
 for why it is exact). A task where no deal is reachable at all scores 0 for
 every play; leave such seeds out of a dataset. Local runs report the
@@ -67,7 +67,8 @@ Each task's `solution/solve.sh` is what Harbor's oracle agent runs:
   the plan through `take_turn`. Its reward is the best the search found
   against that counterpart, which is below 1 when the counterpart never
   concedes the agent's best mutually acceptable deal (1.0 with
-  `--reward-scale reachable`). The search tries every
+  `--reward-scale reachable`, on every task where some deal is reachable;
+  where none is, every play scores 0, the oracle's too). The search tries every
   single move at every turn, then improves one turn at a time; it is not
   proven optimal. If it finds no plan (a custom environment where no move
   sequence completes the episode), `/oracle` answers 409 and `solve.sh` plays

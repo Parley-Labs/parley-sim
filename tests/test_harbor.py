@@ -667,6 +667,23 @@ def test_reachable_reward_needs_scripted_counterparts():
     assert soc and all(c.reward_scale == "reachable" for c in soc)
 
 
+
+def test_reachable_reward_needs_a_ceiling_for_the_focal_seat():
+    """meeting_scheduling has no ceiling with the contact as the focal seat, so
+    export refuses rather than write tasks where every episode scores 0."""
+    from parley_sim.matched import MatchedConfig
+
+    cfg = MatchedConfig(run_id="mc", env="meeting_scheduling", seeds="0:2",
+                        lineup=[{"name": "c", "provider": "scripted", "model": "accommodating"},
+                                {"name": "a", "provider": "scripted", "model": "assistant_scripted"}],
+                        focal_models=["c"], focal_seat="contact",
+                        scripted_counterparts=["assistant_scripted"], adaptive_counterparts=["a"],
+                        run_arms=["soc"], self_null_replicates=0)
+    with pytest.raises(ValueError, match="no reachable ceiling for contact"):
+        harbor_cells(build_grid(cfg), run_id=cfg.run_id, env=cfg.env, env_config={},
+                     lineup=cfg.lineup, reward_scale="reachable")
+
+
 def test_oracle_actions_follow_local_refs():
     from parley_sim.oracle import NoOracle, enumerate_actions
 
