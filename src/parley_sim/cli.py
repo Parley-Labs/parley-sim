@@ -216,7 +216,7 @@ def cmd_harbor_export(args: argparse.Namespace) -> int:
     try:
         cells = harbor_cells(build_grid(cfg), run_id=cfg.run_id, env=cfg.env,
                              env_config=cfg.env_config, lineup=cfg.lineup,
-                             reward_metric=args.reward_metric,
+                             reward_metric=args.reward_metric, reward_scale=args.reward_scale,
                              external_arm=args.harbor_user_arm,
                              external_replicates=args.harbor_user_replicates)
     except ValueError as exc:
@@ -228,6 +228,14 @@ def cmd_harbor_export(args: argparse.Namespace) -> int:
                     seed_secret_env=args.seed_secret_env,
                     extra_ca=Path(args.extra_ca) if args.extra_ca else None)
     print(f"{len(cells)} tasks in {args.out}")
+    if args.reward_scale == "reachable" and not args.seed_secret_env:
+        # (With a seed secret the scenarios, and so the ceilings, aren't known here.)
+        best = envs.get(cfg.env, allow_import=True).best_response
+        unreachable = [c.name for c in cells if best is not None and not best(
+            c.seed, c.env_config, c.focal_seat, {s: l.split(":", 1)[1] for s, l in c.seats.items()})]
+        if unreachable:
+            print(f"{len(unreachable)} of them have no reachable deal (every play scores 0); "
+                  f"consider leaving them out: {', '.join(unreachable)}")
     return 0
 
 
@@ -345,6 +353,10 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--image", help="prebuilt runtime sidecar image (see integrations/harbor)")
     h.add_argument("--reward-metric", default="focal_surplus_share",
                    help="episode metric Harbor records as the reward (default: focal_surplus_share)")
+    h.add_argument("--reward-scale", choices=("raw", "reachable"), default="raw",
+                   help="raw: the reward metric itself; reachable: focal_surplus_share as a share "
+                        "of the best any play reaches against the scripted counterparts, so the "
+                        "best play scores 1.0 (scripted arms only)")
     h.add_argument("--harbor-user-arm", metavar="ARM",
                    help="also export an arm whose counterpart is played by Harbor's simulated user "
                         "(run with --user-agent); its tasks' instruction is the counterpart's brief")

@@ -112,6 +112,10 @@ class HarborCell:
     env_config: dict[str, Any] = field(default_factory=dict)
     lineup: list[dict[str, Any]] = field(default_factory=list)  # specs of the model seats
     reward_metric: str = "focal_surplus_share"
+    # "raw": the metric itself. "reachable": the metric as a share of the best
+    # value any play reaches against these scripted counterparts
+    # (EnvEntry.best_response), so the best possible play scores 1.0.
+    reward_scale: str = "raw"
     config_hash: str | None = None  # of the config the task was exported from; set by export_task
 
     @property
@@ -128,16 +132,27 @@ class HarborCell:
 
 def harbor_cells(grid: list[Any], *, run_id: str, env: str, env_config: dict[str, Any],
                  lineup: list[ModelSpec], reward_metric: str = "focal_surplus_share",
-                 external_arm: str | None = None, external_replicates: int = 1) -> list[HarborCell]:
+                 external_arm: str | None = None, external_replicates: int = 1,
+                 reward_scale: str = "raw") -> list[HarborCell]:
     """A matched grid without its focal model: one cell per (seed, arm,
     replicate), counterparts seated as a local run would seat them. `grid` is
     `parley_sim.matched.build_grid(cfg)`; the cells of its first focal model
     are used. `external_arm` adds an arm on the same seeds whose counterpart
     seats are played from outside (by Harbor's simulated user) through the
-    counterpart tools."""
-    kinds = envs.get(env, allow_import=True).metric_kinds
+    counterpart tools. `reward_scale="reachable"` (see HarborCell) needs every
+    counterpart to be a scripted policy."""
+    entry = envs.get(env, allow_import=True)
+    kinds = entry.metric_kinds
     if reward_metric not in kinds:
         raise ValueError(f"reward metric {reward_metric!r} is not one of {sorted(kinds)}")
+    if reward_scale not in ("raw", "reachable"):
+        raise ValueError(f"reward scale {reward_scale!r} is not 'raw' or 'reachable'")
+    if reward_scale == "reachable":
+        if reward_metric != "focal_surplus_share" or entry.best_response is None:
+            raise ValueError("a reachable reward scales focal_surplus_share, in an environment "
+                             "with a best_response")
+        if external_arm:
+            raise ValueError("a reachable reward needs scripted counterparts, not Harbor's simulated user")
     specs = {m.name: m for m in lineup}
     focal = grid[0].focal if grid else None
     out = []
@@ -151,7 +166,23 @@ def harbor_cells(grid: list[Any], *, run_id: str, env: str, env_config: dict[str
                               replicate=c.replicate, focal_seat=c.focal_seat, seats=seats,
                               env_config=dict(env_config),
                               lineup=[specs[n].model_dump(exclude_none=True) for n in members],
-                              reward_metric=reward_metric))
+                              reward_metric=reward_metric, reward_scale=reward_scale))
+    if reward_scale == "reachable":
+        unscripted = sorted({c.arm for c in out
+                             if not all(label.startswith("policy:") for label in c.seats.values())})
+        if unscripted:
+            raise ValueError(f"a reachable reward needs scripted counterparts; arms {unscripted} "
+                             "have model counterparts (export only the scripted arm: run_arms: [soc])")
+        # The environment must have a ceiling for each cell's focal seat and
+        # counterparts; otherwise every verified episode would score 0.
+        best = entry.best_response
+        unsupported = sorted({f"{c.focal_seat} vs {sorted(c.seats.values())}" for c in out
+                              if best is None or best(c.seed, c.env_config, c.focal_seat,
+                                                      {s: label.split(":", 1)[1]
+                                                       for s, label in c.seats.items()}) is None})
+        if unsupported:
+            raise ValueError(f"{env} has no reachable ceiling for {', '.join(unsupported)}; "
+                             "export these with --reward-scale raw")
     if external_arm:
         if external_arm in {c.arm for c in out} | {"soc", "aoc"}:
             raise ValueError(f"arm {external_arm!r} already exists in the config, or is reserved")
@@ -441,8 +472,20 @@ class HarborRuntime:
         problems = verify(self.entry.env(), lines, make_policy=self.entry.make_policy)
         metrics = self.entry.episode_metrics(lines)
         value = metrics.get(cell.reward_metric)
+        reward = float(value) if value is not None and not problems else 0.0
+        if cell.reward_scale == "reachable" and value is not None and not problems:
+            spec, best = lines[0]["spec"], self.entry.best_response
+            counterparts = {s: p["name"] for s, p in lines[0]["policies"].items()}
+            ceiling = (best(spec["seed"], spec["config"], cell.focal_seat, counterparts)
+                       if best is not None else None)
+            out.update(raw_reward=float(value), reachable=ceiling)
+            if ceiling is None:
+                problems = [*problems, "no reachable ceiling for these counterparts"]
+                reward = 0.0
+            else:  # a task where nothing is reachable scores 0 for every play
+                reward = float(value) / ceiling if ceiling > 0 else 0.0
         out.update(completed=1, verified=int(not problems), problems=problems, metrics=metrics,
-                   reward=float(value) if value is not None and not problems else 0.0)
+                   reward=reward)
         if "deal" in metrics:
             out["no_deal"] = int(metrics["deal"] == 0.0)
         return out
@@ -685,7 +728,8 @@ with open("/logs/verifier/trace.jsonl", "w") as f:
         f.write(json.dumps(line) + "\\n")
 with open("/logs/verifier/result.json", "w") as f:
     json.dump(result, f, indent=2)
-reward = {{k: result[k] for k in ("reward", "no_deal", "completed", "verified") if k in result}}
+reward = {{k: result[k] for k in ("reward", "raw_reward", "reachable", "no_deal", "completed",
+                                 "verified") if k in result}}
 with open("/logs/verifier/reward.json", "w") as f:
     json.dump(reward, f)
 print(json.dumps(reward))

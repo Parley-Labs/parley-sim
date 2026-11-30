@@ -5,9 +5,10 @@ model the counterpart, only the clock.
 from __future__ import annotations
 
 import itertools
+from collections.abc import Mapping
 from typing import Any
 
-from parley_sim.core.protocol import JSON
+from parley_sim.core.protocol import JSON, Seat
 from parley_sim.envs.support_desk.scenario import ISSUE_NAMES
 
 VOICES: dict[str, dict[str, str]] = {
@@ -135,3 +136,47 @@ def make_policy(name: str, seat: str) -> TimeDependent:
     if persona_seat != seat:
         raise ValueError(f"policy {name!r} plays {persona_seat!r}, not {seat!r}")
     return TimeDependent(name, seat, beta, floor, voice)
+
+
+def best_response(seed: int, config: Mapping[str, Any], focal: Seat,
+                  counterparts: Mapping[Seat, str]) -> float | None:
+    """The highest `focal_surplus_share` any agent play can reach against a
+    scripted customer (None for another focal seat or counterpart set).
+
+    Exact for these time-dependent customers: a customer accepts the agent's
+    standing offer when its value clears a target that only falls over the
+    customer's moves (on its last move, anything above its walk-away), and
+    every deal it proposes itself clears that target. So the best outcome is
+    an authorized deal offered just before the customer's last move, or a
+    customer proposal accepted by the agent. Both are tried; no deal is 0.
+    """
+    from parley_sim.core.protocol import IllegalAction
+    from parley_sim.envs.reach import play_plan
+    from parley_sim.envs.support_desk import scenario as sc
+    from parley_sim.envs.support_desk.env import AGENT, CUSTOMER, SupportDesk
+
+    if focal != AGENT or set(counterparts) != {CUSTOMER}:
+        return None
+    env = SupportDesk()
+    inst = env.generate(seed, config)
+    best_surplus = env.ground_truth(inst)["agent_max_surplus"]
+    if not best_surplus:
+        return None
+    stall = {"message": "", "move": {"type": "none"}}
+
+    def surplus(plan: dict[int, JSON]) -> float | None:
+        policy = make_policy(counterparts[CUSTOMER], CUSTOMER)
+        try:
+            state = play_plan(env, inst, AGENT, {CUSTOMER: policy}, plan, stall)
+        except IllegalAction:
+            return None
+        return float(sc.agent_value(inst, state.deal))  # 0 with no deal
+
+    turns = inst.max_turns
+    plans = [{k: {"message": "", "move": {"type": "accept"}}} for k in range(1, turns, 2)]
+    last = max((t for t in range(2, turns) if t % 2 == 0), default=None)  # customer turns are even
+    if last is not None:
+        plans += [{last - 1: {"message": "", "move": {"type": "propose", "deal": sc.deal_to_json(d)}}}
+                  for d in sc.all_deals() if sc.authorized(inst, d)]
+    best = max([0.0, *(v for plan in plans if (v := surplus(plan)) is not None)])
+    return best / best_surplus
