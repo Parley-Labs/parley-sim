@@ -65,7 +65,7 @@ Each task's `solution/solve.sh` is what Harbor's oracle agent runs:
 
 ```bash
 uv build --wheel
-parley-sim harbor-export configs/equiv-sd3.yaml --out tasks --wheel dist/parley_sim-0.0.1-py3-none-any.whl
+parley-sim harbor-export configs/equiv-sd3.yaml --out tasks --wheel dist/parley_sim-0.0.2-py3-none-any.whl
 ```
 
 Each task builds the sidecar from the wheel. To build it once instead, use

@@ -30,7 +30,7 @@ whether the difference is real, noise, or too close to call.
   Export to [Harbor](docs/harbor.md) tasks so any Harbor agent can play
   (experimental).
 
-Status: pre-release (0.0.1). The API may change before 0.1.
+Status: pre-release (0.0.2). The API may change before 0.1.
 
 ## What we found with it
 
